@@ -339,6 +339,7 @@
     min-width:17px;text-align:center;font-size:11.5px;font-variant-numeric:tabular-nums;
     color:var(--ink);font-weight:600;
   }
+  .reset-btn{font-size:11px;padding:3px 9px;border-radius:7px}
 
   .tb{margin:11px 0 0 31px}
   .tb-line{height:4px;background:#eee9dd;border-radius:3px;overflow:hidden}
@@ -552,6 +553,8 @@
     <div>
       <h1>今日任务</h1>
       <p class="sub" id="dateLine">—</p>
+      <span class="scope">测试副本 · 独立数据</span>
+      <button type="button" class="ghost reset-btn" id="resetAll">一键重置</button>
       <p class="rules">勾选完成后不可取消 · 防作弊模式</p>
     </div>
     <div class="ring" id="ring"><span id="ringTxt">0<i>%</i></span></div>
@@ -685,11 +688,28 @@ python -m http.server 8000</code>
      常量
      ============================================================ */
   var MAX_ATTEMPTS = 2;
-  var LS_STATE = "dailyTasks.v3";
-  var LS_HIST  = "dailyTasks.history.v3";
-  var LS_LIB   = "dailyTasks.lib.v1";
-  var BUS      = "dailyTasks.bus.v3";
+  /* 测试副本：独立命名空间，避免与原版共享 localStorage / 广播通道 */
+  var LS_STATE = "dailyTasks.test.v3";
+  var LS_HIST  = "dailyTasks.history.test.v3";
+  var LS_LIB   = "dailyTasks.lib.test.v1";
+  var BUS      = "dailyTasks.bus.test.v3";
+  var LS_RESET = "dailyTasks.test.reset.v1";
   var DEFAULT_MIN = 30;
+
+  /* 一次性迁移：若独立键为空，从原版键复制一份现状，不覆盖原版；重置后不再迁移 */
+  (function migrateNamespace(){
+    try{
+      if(localStorage.getItem(LS_RESET)) return;
+      [["dailyTasks.v3", LS_STATE],
+       ["dailyTasks.history.v3", LS_HIST],
+       ["dailyTasks.lib.v1", LS_LIB]].forEach(function(p){
+        if(!localStorage.getItem(p[1])){
+          var old = localStorage.getItem(p[0]);
+          if(old) localStorage.setItem(p[1], old);
+        }
+      });
+    }catch(e){}
+  })();
 
   var WORKLOAD = {
     light:  {name:"轻量", n:3},
@@ -1062,25 +1082,78 @@ python -m http.server 8000</code>
     return next();
   }
 
+  /* ---------------- 自动读取：优先 fetch ./tasks.json ---------------- */
+  function fetchTasksJson(){
+    // 页面与 tasks.json 同目录（GitHub Pages 仓库根目录）时可直接读取
+    return fetch('./tasks.json', {cache:"no-store"}).then(function(r){
+      if(!r.ok) throw new Error("HTTP " + r.status);
+      return r.text();
+    }).then(function(t){
+      if(!t || !t.trim()) throw new Error("文件为空");
+      var ok = applyLibText(t, "tasks.json", "http");
+      renderLib();
+      if(!ok) throw new Error("解析或载入失败");
+      return true;
+    });
+  }
+
+  function showManualFallback(){
+    if(document.getElementById("autoLoadNotice")) return;
+    var box = document.createElement("div");
+    box.id = "autoLoadNotice";
+    box.setAttribute("role", "status");
+    box.style.cssText = "position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:9999;" +
+      "max-width:min(92vw,560px);background:#fff;color:#111;border:1px solid #d1d5db;border-radius:12px;" +
+      "box-shadow:0 10px 30px rgba(0,0,0,.18);padding:14px 16px;display:flex;gap:12px;align-items:center;" +
+      "font:14px/1.6 system-ui,-apple-system,sans-serif;";
+    var msg = document.createElement("span");
+    msg.style.cssText = "flex:1;";
+    msg.textContent = "自动读取 tasks.json 失败。请手动选择任务文件（.json / .txt）。";
+    var pick = document.createElement("button");
+    pick.type = "button";
+    pick.textContent = "选择文件";
+    pick.style.cssText = "flex:none;padding:8px 14px;border:0;border-radius:8px;background:#2563eb;" +
+      "color:#fff;cursor:pointer;font-size:14px;";
+    var close = document.createElement("button");
+    close.type = "button";
+    close.textContent = "×";
+    close.title = "关闭提示";
+    close.style.cssText = "flex:none;padding:4px 9px;border:0;background:transparent;color:#6b7280;" +
+      "cursor:pointer;font-size:20px;line-height:1;";
+    box.appendChild(msg);
+    box.appendChild(pick);
+    box.appendChild(close);
+    document.body.appendChild(box);
+    pick.addEventListener("click", function(){
+      pickFile(function(ok){ if(ok){ try{ document.body.removeChild(box); }catch(e){} } });
+    });
+    close.addEventListener("click", function(){ try{ document.body.removeChild(box); }catch(e){} });
+  }
+
   function autoLoad(){
-    // 1) 记住的文件句柄（Chromium，且已授权）→ 真正自动
-    idbGet("libHandle").then(function(h){
-      if(!h) return Promise.reject(new Error("nohandle"));
-      var q = h.queryPermission ? h.queryPermission({mode:"read"}) : Promise.resolve("granted");
-      return q.then(function(perm){
-        if(perm !== "granted") return Promise.reject(new Error("denied"));
-        return h.getFile();
-      }).then(function(f){
-        return readText(f).then(function(t){
-          applyLibText(t, f.name, "file");
-          renderLib();
-          return true;
+    // 1) 页面加载后首先自动 fetch 同目录的 tasks.json
+    return fetchTasksJson().catch(function(){
+      // 2) fetch 失败再退回已授权的文件句柄（Chromium）
+      return idbGet("libHandle").then(function(h){
+        if(!h || !h.getFile) throw new Error("nohandle");
+        var q = h.queryPermission ? h.queryPermission({mode:"read"}) : Promise.resolve("granted");
+        return q.then(function(perm){
+          if(perm !== "granted") throw new Error("denied");
+          return h.getFile();
+        }).then(function(f){
+          return readText(f).then(function(t){
+            var ok = applyLibText(t, f.name, "file");
+            renderLib();
+            if(!ok) throw new Error("载入失败");
+            return true;
+          });
         });
       });
     }).catch(function(){
-      // 2) 同目录 fetch（本地 http 服务下有效）
-      return tryFetchCandidates();
-    }).catch(function(){ /* 静默 */ });
+      // 3) 都失败：提示用户手动选择（不再静默）
+      showManualFallback();
+      return false;
+    });
   }
 
   /* ============================================================
@@ -1889,7 +1962,7 @@ python -m http.server 8000</code>
   function exportHistoryJson(){
     if(!hist.length){ toast("还没有历史报告可备份"); return; }
     var data = {
-      app: "今日任务",
+      app: "今日任务 · 测试副本",
       version: 1,
       exportedAt: new Date().toISOString(),
       count: hist.length,
@@ -3146,6 +3219,20 @@ python -m http.server 8000</code>
     toast("已按档位自动分配");
   });
 
+  $("#resetAll").addEventListener("click", function(){
+    if(!confirm("确定清空测试副本的全部数据吗？\n今日状态、历史报告、任务库缓存和文件记忆都会被清除。")) return;
+    try{
+      [LS_STATE, LS_HIST, LS_LIB].forEach(function(k){ localStorage.removeItem(k); });
+      localStorage.setItem(LS_RESET, "1");
+    }catch(e){}
+    try{ idbSet("libHandle", null).catch(function(){}); }catch(e){}
+    hist = []; LIB = null; addOpen = false;
+    state = buildDay(dateKey(new Date()), "normal", 0, "random", [], [], {});
+    save(); saveHist();
+    render(); renderLib();
+    toast("已重置测试副本 · 请重新选择任务文件");
+  });
+
   $("#runDock").addEventListener("click", function(e){
     var b = e.target.closest("[data-dock]");
     if(!b) return;
@@ -3529,11 +3616,14 @@ python -m http.server 8000</code>
     var h = pendingYesterday();
     if(h) setTimeout(function(){ if(!sheetOpen()) openYesterdayReport(h); }, 420);
 
-    // 后台尝试自动读取（句柄 → 同目录 fetch），失败就静默保持现状
-    autoLoad();
+    // 自动读取改到 window.onload 后执行（见文件末尾）
   }
 
   boot();
+
+  /* 页面加载完成后：自动 fetch ./tasks.json；失败则提示手动选择 */
+  if(document.readyState === "complete") autoLoad();
+  else window.addEventListener("load", autoLoad);
 })();
 </script>
 </body>
